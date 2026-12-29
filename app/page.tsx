@@ -1,16 +1,27 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useSelector, useDispatch } from 'react-redux';
 import { RootState, AppDispatch } from '@/lib/store';
 import { 
   setPlaylistResult, 
   setCurrentResult, 
-  cleanExpiredCache 
+  cleanExpiredCache,
+  clearCache
 } from '@/lib/store/playlistSlice';
-import { extractPlaylistId } from '@/lib/parser';
-import { ExtractResponse } from '@/type';
+import { 
+  extractPlaylistId, 
+  parseDurationToSeconds, 
+  formatSecondsToHumanReadable 
+} from '@/lib/parser';
+import { ExtractResponse, ResultItem } from '@/type';
+import SoftAurora from '@/components/SoftAurora';
+import TextType from '@/components/TextType';
+import ScrambledText from '@/components/ScrambledText';
+import ShutterGlyphFooter from '@/app/components/Footer';
+import { FlowButton } from '@/components/button';
+import ParticleButton from '@/components/kokonutui/particle-button';
 import { 
   Download, 
   Copy, 
@@ -20,7 +31,7 @@ import {
   ArrowRight, 
   Clock, 
   ListVideo, 
-  Sparkles, 
+  Activity, 
   Link as LinkIcon, 
   X, 
   ShieldCheck, 
@@ -28,10 +39,19 @@ import {
   AlertCircle, 
   FileJson, 
   Zap, 
-  Loader2 
+  Loader2,
+  History,
+  Gauge,
+  RotateCcw,
+  ListChecks,
+  TrendingUp,
+  TrendingDown,
+  BarChart3
 } from 'lucide-react';
 
 const TWELVE_HOURS_MS = 12 * 60 * 60 * 1000;
+const PLAYBACK_SPEEDS = [1, 1.25, 1.5, 1.75, 2] as const;
+const SAMPLE_PLAYLIST_URL = 'https://www.youtube.com/playlist?list=PL4cUxeGkcC9gZD-Tvwfod2gaISzfRiP9d';
 
 export default function Home() {
   const [url, setUrl] = useState('');
@@ -45,22 +65,35 @@ export default function Home() {
 
   // UI State
   const [searchQuery, setSearchQuery] = useState('');
-  const [copiedType, setCopiedType] = useState<'json' | 'txt' | null>(null);
+  const [copiedType, setCopiedType] = useState<'json' | 'txt' | 'md' | null>(null);
   const [activeModal, setActiveModal] = useState<'privacy' | 'terms' | null>(null);
+  const [highlightedId, setHighlightedId] = useState<number | null>(null);
+
+  // Feature State: Playback Speed & Range/Subset Selection
+  const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
+  const [excludedIds, setExcludedIds] = useState<Set<number>>(new Set());
+  const [rangeStart, setRangeStart] = useState<string>('');
+  const [rangeEnd, setRangeEnd] = useState<string>('');
 
   // Clean expired caches on mount
   useEffect(() => {
     dispatch(cleanExpiredCache());
   }, [dispatch]);
 
-  const handleExtract = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!url.trim()) return;
+  // Reset selection & range whenever a new playlist result is loaded
+  useEffect(() => {
+    setExcludedIds(new Set());
+    setRangeStart('');
+    setRangeEnd('');
+    setSearchQuery('');
+  }, [result]);
+
+  const extractFromUrl = async (targetUrl: string) => {
+    if (!targetUrl.trim()) return;
 
     setError(null);
 
-    // Normalize URL key (use playlist ID if available, otherwise trimmed URL)
-    const normalizedKey = extractPlaylistId(url) || url.trim();
+    const normalizedKey = extractPlaylistId(targetUrl) || targetUrl.trim();
 
     // Check Redux Persisted Cache with 12 hour TTL
     const cachedEntry = cache[normalizedKey];
@@ -75,7 +108,7 @@ export default function Home() {
       const res = await fetch('/api/extract', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url }),
+        body: JSON.stringify({ url: targetUrl }),
       });
 
       const data: ExtractResponse = await res.json();
@@ -83,7 +116,6 @@ export default function Home() {
         throw new Error(data.error || 'Failed to extract playlist data.');
       }
 
-      // Save to Redux store & persist cache
       dispatch(setPlaylistResult({ key: normalizedKey, result: data }));
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'An error occurred during extraction.');
@@ -92,39 +124,209 @@ export default function Home() {
     }
   };
 
-  const downloadJSON = () => {
+  const handleExtract = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    await extractFromUrl(url);
+  };
+
+  const handleTrySample = async () => {
+    setUrl(SAMPLE_PLAYLIST_URL);
+    await extractFromUrl(SAMPLE_PLAYLIST_URL);
+  };
+
+  const handleClearResult = () => {
+    dispatch(setCurrentResult(null));
+    setUrl('');
+    setError(null);
+  };
+
+  // Recent cached playlists (non-expired, newest first, max 5)
+  const recentPlaylists = useMemo(() => {
+    const now = Date.now();
+    return Object.entries(cache)
+      .filter(([, entry]) => now - entry.timestamp < TWELVE_HOURS_MS && entry.data?.success)
+      .sort((a, b) => b[1].timestamp - a[1].timestamp)
+      .slice(0, 5);
+  }, [cache]);
+
+  const filteredItems = useMemo(() => {
+    return result?.items.filter(item => 
+      item.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
+      item.duration.toLowerCase().includes(searchQuery.toLowerCase())
+    ) || [];
+  }, [result, searchQuery]);
+
+  const selectedItems = useMemo(() => {
+    if (!result) return [];
+    return result.items.filter(item => !excludedIds.has(item.id));
+  }, [result, excludedIds]);
+
+  // Derived duration, playback speed & playlist insights
+  const insights = useMemo(() => {
+    if (!selectedItems.length) {
+      return {
+        rawSeconds: 0,
+        adjustedSeconds: 0,
+        adjustedFormatted: '0 secs',
+        averageFormatted: '0 secs',
+        shortest: null as { item: ResultItem; seconds: number } | null,
+        longest: null as { item: ResultItem; seconds: number } | null,
+      };
+    }
+
+    let rawSeconds = 0;
+    let shortest: { item: ResultItem; seconds: number } | null = null;
+    let longest: { item: ResultItem; seconds: number } | null = null;
+
+    for (const item of selectedItems) {
+      const sec = parseDurationToSeconds(item.duration);
+      rawSeconds += sec;
+
+      if (sec > 0) {
+        if (!shortest || sec < shortest.seconds) {
+          shortest = { item, seconds: sec };
+        }
+        if (!longest || sec > longest.seconds) {
+          longest = { item, seconds: sec };
+        }
+      }
+    }
+
+    const adjustedSeconds = Math.round(rawSeconds / playbackSpeed);
+    const avgSeconds = Math.round(rawSeconds / selectedItems.length);
+
+    return {
+      rawSeconds,
+      adjustedSeconds,
+      adjustedFormatted: formatSecondsToHumanReadable(adjustedSeconds),
+      averageFormatted: formatSecondsToHumanReadable(avgSeconds),
+      shortest,
+      longest,
+    };
+  }, [selectedItems, playbackSpeed]);
+
+  // Selection helpers
+  const toggleItemSelection = (id: number) => {
+    setExcludedIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const allFilteredSelected = filteredItems.length > 0 && filteredItems.every(item => !excludedIds.has(item.id));
+
+  const toggleSelectAllFiltered = () => {
+    setExcludedIds(prev => {
+      const next = new Set(prev);
+      if (allFilteredSelected) {
+        filteredItems.forEach(item => next.add(item.id));
+      } else {
+        filteredItems.forEach(item => next.delete(item.id));
+      }
+      return next;
+    });
+  };
+
+  const applyRangeSelection = () => {
     if (!result) return;
-    const jsonToExport = result.items.map(({ id, title, duration }) => ({ id, title, duration }));
-    const blob = new Blob([JSON.stringify(jsonToExport, null, 2)], { type: 'application/json' });
+    const start = Math.max(1, parseInt(rangeStart, 10) || 1);
+    const end = Math.min(result.items.length, parseInt(rangeEnd, 10) || result.items.length);
+    const next = new Set<number>();
+    for (const item of result.items) {
+      if (item.id < start || item.id > end) {
+        next.add(item.id);
+      }
+    }
+    setExcludedIds(next);
+  };
+
+  const resetSelection = () => {
+    setExcludedIds(new Set());
+    setRangeStart('');
+    setRangeEnd('');
+  };
+
+  const scrollToVideo = (id: number) => {
+    if (searchQuery) setSearchQuery('');
+    setHighlightedId(id);
+    setTimeout(() => {
+      const row = document.getElementById(`video-row-${id}`);
+      row?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 50);
+    setTimeout(() => {
+      setHighlightedId((prev) => (prev === id ? null : prev));
+    }, 1800);
+  };
+
+  // Export helpers (respecting active selection & playback speed)
+  const triggerDownload = (content: string, filename: string, mimeType: string) => {
+    const blob = new Blob([content], { type: mimeType });
     const blobUrl = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = blobUrl;
-    a.download = `playlist_data.json`;
+    a.download = filename;
     a.click();
     URL.revokeObjectURL(blobUrl);
   };
 
-  const downloadTXT = () => {
+  const downloadJSON = async () => {
     if (!result) return;
-    const content = `Total Duration: ${result.totalDurationFormatted}\nTotal Videos: ${result.totalVideos}\n\n` +
-      result.items.map(item => `${item.id}. ${item.title} (${item.duration})`).join('\n');
-    const blob = new Blob([content], { type: 'text/plain' });
-    const blobUrl = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = blobUrl;
-    a.download = `playlist_duration.txt`;
-    a.click();
-    URL.revokeObjectURL(blobUrl);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const jsonToExport = selectedItems.map(({ id, title, duration, videoId }) => ({
+      id,
+      title,
+      duration,
+      ...(videoId ? { url: `https://www.youtube.com/watch?v=${videoId}` } : {}),
+    }));
+    triggerDownload(JSON.stringify(jsonToExport, null, 2), 'playlist_data.json', 'application/json');
   };
 
-  const copyToClipboard = (type: 'json' | 'txt') => {
+  const downloadTXT = async () => {
     if (!result) return;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const speedNote = playbackSpeed !== 1 ? ` (${playbackSpeed}x speed)` : '';
+    const content = `Total Duration${speedNote}: ${insights.adjustedFormatted}\nSelected Videos: ${selectedItems.length} / ${result.totalVideos}\n\n` +
+      selectedItems.map(item => `${item.id}. ${item.title} (${item.duration})`).join('\n');
+    triggerDownload(content, 'playlist_duration.txt', 'text/plain');
+  };
+
+  const buildMarkdownChecklist = () => {
+    if (!result) return '';
+    const speedNote = playbackSpeed !== 1 ? ` at ${playbackSpeed}x` : '';
+    const header = `# ${result.title || 'YouTube Playlist'}\n\n- **Videos**: ${selectedItems.length} / ${result.totalVideos}\n- **Total Runtime${speedNote}**: ${insights.adjustedFormatted}\n\n`;
+    const list = selectedItems
+      .map(item => {
+        const label = item.videoId
+          ? `[${item.title}](https://www.youtube.com/watch?v=${item.videoId})`
+          : item.title;
+        return `- [ ] ${item.id}. ${label} \`(${item.duration || '--:--'})\``;
+      })
+      .join('\n');
+    return header + list;
+  };
+
+  const downloadMarkdown = async () => {
+    if (!result) return;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    triggerDownload(buildMarkdownChecklist(), 'playlist_checklist.md', 'text/markdown;charset=utf-8;');
+  };
+
+  const copyToClipboard = async (type: 'json' | 'txt' | 'md') => {
+    if (!result) return;
+    await new Promise((resolve) => setTimeout(resolve, 250));
     let text = '';
     if (type === 'json') {
-      const jsonToExport = result.items.map(({ id, title, duration }) => ({ id, title, duration }));
+      const jsonToExport = selectedItems.map(({ id, title, duration }) => ({ id, title, duration }));
       text = JSON.stringify(jsonToExport, null, 2);
+    } else if (type === 'md') {
+      text = buildMarkdownChecklist();
     } else {
-      text = `Total Duration: ${result.totalDurationFormatted}\nTotal Videos: ${result.totalVideos}\n`;
+      text = `Total Duration: ${insights.adjustedFormatted}\nSelected Videos: ${selectedItems.length}\n`;
     }
 
     navigator.clipboard.writeText(text);
@@ -132,485 +334,590 @@ export default function Home() {
     setTimeout(() => setCopiedType(null), 2000);
   };
 
-  const filteredItems = result?.items.filter(item => 
-    item.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-    item.duration.toLowerCase().includes(searchQuery.toLowerCase())
-  ) || [];
-
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', minHeight: '100vh' }}>
+    <div className="relative flex flex-col min-h-screen bg-black text-white selection:bg-white selection:text-black">
       
-      {/* ─── HEADER ─── */}
-      <motion.header 
-        initial={{ y: -20, opacity: 0 }}
-        animate={{ y: 0, opacity: 1 }}
-        transition={{ duration: 0.5, ease: 'easeOut' }}
-        style={{ 
-          borderBottom: '1px solid var(--border-indigo)', 
-          background: 'rgba(22, 25, 34, 0.88)', 
-          backdropFilter: 'blur(16px)',
-          position: 'sticky',
-          top: 0,
-          zIndex: 50
-        }}
-      >
-        <div className="site-container" style={{ 
-          height: '70px', 
-          display: 'flex', 
-          alignItems: 'center', 
-          justifyContent: 'space-between' 
-        }}>
-          {/* Brand Logo & Name */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-            <div style={{ 
-              background: 'linear-gradient(135deg, var(--c-primary), #ea580c)', 
-              color: '#ffffff', 
-              width: '38px',
-              height: '38px',
-              borderRadius: '10px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontWeight: 800,
-              fontSize: '1.15rem',
-              boxShadow: '0 4px 14px rgba(246, 141, 31, 0.35)'
-            }}>
-              <Zap size={20} fill="#ffffff" />
-            </div>
-            <div>
-              <div style={{ fontSize: '1.1rem', fontWeight: 800, letterSpacing: '-0.02em', color: 'var(--text-main)' }}>
-                TrackPulse
+      {/* ─── SOFT AURORA BACKGROUND ─── */}
+      <div className="fixed inset-0 z-0 pointer-events-none">
+        <SoftAurora
+          speed={0.75}
+          scale={1.8}
+          brightness={1.1}
+          color1="#f7f7f7"
+          color2="#e100ff"
+          bandHeight={0.5}
+          bandSpread={0.75}
+          enableMouseInteraction
+          mouseInfluence={0.3}
+          spectrum={0.85}
+          colorSpeed={1.9}
+          noiseFrequency={2.5}
+          noiseAmplitude={1}
+          tilt={0}
+          octaveDecay={0.12}
+          layerOffset={0}
+          clickPulse
+          intro
+          lightMode={false}
+        />
+      </div>
+
+      {/* ─── FOREGROUND LAYER ─── */}
+      <div className="relative z-10 flex flex-col min-h-screen">
+
+        {/* ─── HEADER ─── */}
+        <motion.header 
+          initial={{ y: -20, opacity: 0 }}
+          animate={{ y: 0, opacity: 1 }}
+          transition={{ duration: 0.5, ease: 'easeOut' }}
+          className="border-b border-white/10 bg-black/60 backdrop-blur-xl sticky top-0 z-50"
+        >
+          <div className="w-full max-w-[1120px] mx-auto px-6 h-[70px] flex items-center justify-between">
+            {/* Brand Logo & Name */}
+            <div className="flex items-center gap-3">
+              <div className="w-[38px] h-[38px] rounded-[10px] bg-black text-white border border-white/80 flex items-center justify-center font-extrabold text-lg">
+                <Zap size={20} className="fill-white" />
               </div>
-              <div style={{ fontSize: '0.75rem', color: 'var(--text-dim)', fontWeight: 500 }}>
-                YouTube Playlist Engine
+              <div>
+                <div className="text-[1.1rem] font-extrabold tracking-tight text-white">
+                  TrackPulse
+                </div>
+                <div className="text-xs font-medium text-neutral-400">
+                  YouTube Playlist Engine
+                </div>
               </div>
             </div>
-          </div>
 
-          {/* Header Status */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-              <span style={{ width: '8px', height: '8px', borderRadius: '50%', backgroundColor: '#22c55e', display: 'inline-block', boxShadow: '0 0 8px #22c55e' }}></span>
-              <span style={{ fontWeight: 500 }}>Engine Ready</span>
-            </div>
-
-            <div style={{ height: '20px', width: '1px', background: 'var(--border-indigo)' }}></div>
-
-            <div style={{ display: 'flex', gap: '0.5rem' }}>
-              <span className="badge badge-orange" style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                <FileJson size={12} /> JSON & TXT
+            {/* Header Format Badge + Reset */}
+            <div className="flex items-center gap-2.5">
+              {result && (
+                <FlowButton
+                  type="button"
+                  size="sm"
+                  text="New Search"
+                  onClick={handleClearResult}
+                />
+              )}
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-white/15 bg-white/5 text-neutral-300 text-xs font-semibold">
+                <FileJson size={12} /> JSON · MD · TXT
               </span>
             </div>
           </div>
-        </div>
-      </motion.header>
+        </motion.header>
 
-      {/* ─── MAIN CONTENT ─── */}
-      <main className="site-container" style={{ flex: 1, padding: '3.5rem 1.5rem' }}>
-        
-        {/* Hero Section */}
-        <motion.section 
-          initial={{ opacity: 0, y: 15 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.6, delay: 0.1 }}
-          style={{ textAlign: 'center', marginBottom: '3rem' }}
-        >
-          <div style={{ display: 'inline-flex', marginBottom: '1rem' }}>
-            <span className="badge badge-periwinkle">
-              <Sparkles size={13} /> High-Speed YouTube Metadata Extraction
-            </span>
-          </div>
-          <h1 style={{ 
-            fontSize: '2.85rem', 
-            fontWeight: 800, 
-            letterSpacing: '-0.03em', 
-            marginBottom: '1rem',
-            lineHeight: 1.2 
-          }}>
-            Extract Video Titles & Durations in <span style={{ color: 'var(--c-signal)' }}>Seconds</span>
-          </h1>
-          <p style={{ 
-            color: 'var(--text-muted)', 
-            fontSize: '1.1rem', 
-            maxWidth: '640px', 
-            margin: '0 auto', 
-            lineHeight: 1.6 
-          }}>
-            Paste any YouTube playlist link or video watch link to parse video titles, exact timestamps, and calculate total runtime.
-          </p>
-        </motion.section>
-
-        {/* Input Form Card */}
-        <motion.div 
-          initial={{ opacity: 0, scale: 0.98 }}
-          animate={{ opacity: 1, scale: 1 }}
-          transition={{ duration: 0.5, delay: 0.2 }}
-          className="card-elevated" 
-          style={{ padding: '1.75rem', marginBottom: '2.5rem' }}
-        >
-          <form onSubmit={handleExtract}>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-              <label style={{ fontSize: '0.9rem', fontWeight: 600, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                <LinkIcon size={16} color="var(--c-canvas-soft)" /> YouTube Playlist / Watch Link:
-              </label>
-
-              <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
-                <input
-                  type="text"
-                  className="input-text"
-                  placeholder="https://www.youtube.com/watch?v=...&list=... or https://www.youtube.com/playlist?list=..."
-                  value={url}
-                  onChange={(e) => setUrl(e.target.value)}
-                  style={{ flex: 1, minWidth: '280px' }}
-                />
-                <motion.button 
-                  whileHover={{ scale: 1.02 }}
-                  whileTap={{ scale: 0.98 }}
-                  type="submit" 
-                  className="btn btn-signal"
-                  disabled={loading || !url.trim()}
-                  style={{ minWidth: '160px' }}
-                >
-                  {loading ? (
-                    <>
-                      <Loader2 size={16} className="animate-spin" />
-                      <span>Extracting...</span>
-                    </>
-                  ) : (
-                    <>
-                      <span>Extract Metadata</span>
-                      <ArrowRight size={16} />
-                    </>
-                  )}
-                </motion.button>
-              </div>
-            </div>
-          </form>
-
-          <AnimatePresence>
-            {error && (
-              <motion.div 
-                initial={{ opacity: 0, height: 0 }}
-                animate={{ opacity: 1, height: 'auto' }}
-                exit={{ opacity: 0, height: 0 }}
-                style={{ 
-                  marginTop: '1.25rem', 
-                  padding: '0.85rem 1.25rem', 
-                  background: 'rgba(230, 0, 18, 0.12)', 
-                  border: '1px solid rgba(230, 0, 18, 0.35)', 
-                  borderRadius: 'var(--radius-md)', 
-                  color: '#fca5a5',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '0.75rem',
-                  fontSize: '0.9rem'
-                }}
-              >
-                <AlertCircle size={18} />
-                <span>{error}</span>
-              </motion.div>
-            )}
-          </AnimatePresence>
-        </motion.div>
-
-        {/* ─── SKELETON LOADING SCREEN ─── */}
-        {loading && (
-          <motion.div 
+        {/* ─── MAIN CONTENT ─── */}
+        <main className={`w-full max-w-[1120px] mx-auto flex-1 px-6 flex flex-col ${!loading && !result ? 'justify-center pb-24 pt-6' : 'py-14'}`}>
+          
+          {/* Hero Section */}
+          <motion.section 
             initial={{ opacity: 0, y: 15 }}
             animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -15 }}
-            transition={{ duration: 0.3 }}
-            style={{ marginBottom: '2rem' }}
+            transition={{ duration: 0.6, delay: 0.1 }}
+            className="text-center mb-7"
           >
-            {/* Top Metric Cards Skeleton */}
-            <div style={{ 
-              display: 'grid', 
-              gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', 
-              gap: '1rem', 
-              marginBottom: '1.5rem' 
-            }}>
-              <div className="card" style={{ padding: '1.25rem 1.5rem', display: 'flex', alignItems: 'center', gap: '1rem' }}>
-                <div className="skeleton" style={{ width: '48px', height: '48px', borderRadius: 'var(--radius-md)' }} />
-                <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  <div className="skeleton" style={{ width: '70px', height: '14px' }} />
-                  <div className="skeleton" style={{ width: '45px', height: '24px' }} />
-                </div>
-              </div>
-
-              <div className="card" style={{ padding: '1.25rem 1.5rem', display: 'flex', alignItems: 'center', gap: '1rem' }}>
-                <div className="skeleton" style={{ width: '48px', height: '48px', borderRadius: 'var(--radius-md)' }} />
-                <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  <div className="skeleton" style={{ width: '85px', height: '14px' }} />
-                  <div className="skeleton" style={{ width: '110px', height: '24px' }} />
-                </div>
-              </div>
-
-              <div className="card" style={{ padding: '1.25rem 1.5rem', display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '0.75rem' }}>
-                <div className="skeleton" style={{ width: '100px', height: '36px', borderRadius: 'var(--radius-md)' }} />
-                <div className="skeleton" style={{ width: '100px', height: '36px', borderRadius: 'var(--radius-md)' }} />
-              </div>
+            <div className="flex justify-center mb-4">
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-white/15 bg-black/50 backdrop-blur-md text-neutral-300 text-xs font-semibold">
+                <Activity size={13} /> High-Speed YouTube Metadata Extraction
+              </span>
             </div>
+            <TextType
+              as="h1"
+              text="Extract Video Titles & Durations in Seconds"
+              typingSpeed={42}
+              loop={false}
+              showCursor={true}
+              cursorCharacter="_"
+              className="block w-full text-4xl sm:text-[2.85rem] font-extrabold tracking-tight mb-4 leading-tight text-white"
+            />
+            <ScrambledText
+              radius={90}
+              duration={1.0}
+              speed={0.5}
+              scrambleChars=".:"
+              color="#d4d4d4"
+              className="!m-0 !max-w-[640px] !mx-auto !font-sans !text-base sm:!text-[1.1rem] leading-relaxed text-center"
+            >
+              Paste any YouTube playlist link or video watch link to parse video titles, exact timestamps, and calculate total runtime.
+            </ScrambledText>
+          </motion.section>
 
-            {/* Video List Table Skeleton */}
-            <div className="card" style={{ padding: '1.5rem' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.5rem' }}>
-                <div className="skeleton" style={{ width: '220px', height: '24px' }} />
-                <div className="skeleton" style={{ width: '200px', height: '36px', borderRadius: 'var(--radius-md)' }} />
-              </div>
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                {[1, 2, 3, 4, 5, 6, 7].map((n) => (
-                  <div 
-                    key={n} 
-                    style={{ 
-                      display: 'flex', 
-                      alignItems: 'center', 
-                      justifyContent: 'space-between', 
-                      padding: '12px 14px', 
-                      borderBottom: '1px solid rgba(255, 255, 255, 0.04)',
-                      gap: '1rem'
-                    }}
+          {/* Input Form Card (Aligned with the SoftAurora light band) */}
+          <motion.div 
+            initial={{ opacity: 0, scale: 0.98 }}
+            animate={{ opacity: 1, scale: 1 }}
+            transition={{ duration: 0.5, delay: 0.2 }}
+            className="border border-white/15 bg-neutral-950/65 backdrop-blur-xl rounded-[14px] p-7 mb-10 shadow-[0_0_60px_-15px_rgba(255,255,255,0.12)]"
+          >
+            <form onSubmit={handleExtract}>
+              <div className="flex flex-col gap-3.5">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <label className="text-[0.9rem] font-semibold flex items-center gap-2 text-neutral-200">
+                    <LinkIcon size={16} className="text-neutral-400" /> YouTube Playlist / Watch Link:
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleTrySample}
+                    disabled={loading}
+                    className="text-xs font-medium text-neutral-400 hover:text-white underline underline-offset-4 cursor-pointer disabled:opacity-40 transition-colors bg-transparent border-none"
                   >
-                    <div className="skeleton" style={{ width: '24px', height: '16px' }} />
-                    <div className="skeleton" style={{ flex: 1, height: '16px', maxWidth: `${75 - (n % 4) * 10}%` }} />
-                    <div className="skeleton" style={{ width: '60px', height: '22px', borderRadius: 'var(--radius-full)' }} />
+                    Try sample playlist
+                  </button>
+                </div>
+
+                <div className="flex gap-3 flex-wrap">
+                  <input
+                    type="text"
+                    className="flex-1 min-w-[280px] border border-white/15 bg-black/75 text-white placeholder:text-neutral-500 rounded-[10px] px-4 py-3 text-[0.925rem] outline-none transition-colors focus:border-white/50 focus:ring-2 focus:ring-white/10"
+                    placeholder="https://www.youtube.com/watch?v=...&list=... or https://www.youtube.com/playlist?list=..."
+                    value={url}
+                    onChange={(e) => setUrl(e.target.value)}
+                  />
+                  <FlowButton
+                    type="submit"
+                    disabled={loading || !url.trim()}
+                    text={loading ? 'Extracting...' : 'Extract Metadata'}
+                    className="min-w-[180px]"
+                  />
+                </div>
+
+                {/* Recent Cached Playlists */}
+                {recentPlaylists.length > 0 && (
+                  <div className="flex items-center gap-2 flex-wrap pt-1">
+                    <span className="inline-flex items-center gap-1 text-xs text-neutral-500 font-medium">
+                      <History size={12} /> Recent:
+                    </span>
+                    {recentPlaylists.map(([key, entry]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => dispatch(setCurrentResult(entry.data))}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-white/10 bg-white/[0.04] hover:bg-white/10 text-neutral-300 hover:text-white transition-colors text-xs cursor-pointer max-w-[220px]"
+                        title={entry.data.title || key}
+                      >
+                        <span className="truncate">{entry.data.title || key}</span>
+                        <span className="text-neutral-500 shrink-0">({entry.data.totalVideos})</span>
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => dispatch(clearCache())}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-neutral-500 hover:text-white transition-colors text-xs cursor-pointer bg-transparent border-none"
+                      title="Clear recent searches"
+                    >
+                      <X size={12} /> Clear
+                    </button>
                   </div>
-                ))}
+                )}
               </div>
-            </div>
+            </form>
+
+            <AnimatePresence>
+              {error && (
+                <motion.div 
+                  initial={{ opacity: 0, height: 0 }}
+                  animate={{ opacity: 1, height: 'auto' }}
+                  exit={{ opacity: 0, height: 0 }}
+                  className="mt-5 px-5 py-3.5 border border-white/20 bg-neutral-900/90 text-neutral-200 rounded-[10px] flex items-center gap-3 text-[0.9rem]"
+                >
+                  <AlertCircle size={18} className="text-neutral-300 shrink-0" />
+                  <span>{error}</span>
+                </motion.div>
+              )}
+            </AnimatePresence>
           </motion.div>
-        )}
 
-        {/* Results Area */}
-        <AnimatePresence>
-          {!loading && result && (
-            <motion.section 
-              initial={{ opacity: 0, y: 20 }}
+          {/* ─── SKELETON LOADING SCREEN ─── */}
+          {loading && (
+            <motion.div 
+              initial={{ opacity: 0, y: 15 }}
               animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -20 }}
-              transition={{ duration: 0.5 }}
+              exit={{ opacity: 0, y: -15 }}
+              transition={{ duration: 0.3 }}
+              className="mb-8"
             >
-              
-              {/* Metric Overview Cards */}
-              <div style={{ 
-                display: 'grid', 
-                gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', 
-                gap: '1rem', 
-                marginBottom: '1.5rem' 
-              }}>
-                <motion.div 
-                  whileHover={{ y: -2 }}
-                  transition={{ duration: 0.2 }}
-                  className="card" 
-                  style={{ padding: '1.25rem 1.5rem', display: 'flex', alignItems: 'center', gap: '1rem' }}
-                >
-                  <div style={{ 
-                    background: 'rgba(122, 138, 186, 0.15)', 
-                    color: 'var(--c-canvas-soft)', 
-                    padding: '0.75rem', 
-                    borderRadius: 'var(--radius-md)' 
-                  }}>
-                    <ListVideo size={24} />
+              {/* Top Metric Cards Skeleton */}
+              <div className="grid grid-cols-[repeat(auto-fit,minmax(220px,1fr))] gap-4 mb-6">
+                <div className="border border-white/10 bg-neutral-950/75 backdrop-blur-xl rounded-[14px] px-6 py-5 flex items-center gap-4">
+                  <div className="animate-pulse bg-neutral-800 rounded-[10px] w-12 h-12" />
+                  <div className="flex-1 flex flex-col gap-2">
+                    <div className="animate-pulse bg-neutral-800 rounded w-[70px] h-3.5" />
+                    <div className="animate-pulse bg-neutral-800 rounded w-[45px] h-6" />
                   </div>
-                  <div>
-                    <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', fontWeight: 500 }}>Total Videos</p>
-                    <h3 style={{ fontSize: '1.5rem', fontWeight: 700 }}>{result.totalVideos}</h3>
-                  </div>
-                </motion.div>
+                </div>
 
-                <motion.div 
-                  whileHover={{ y: -2 }}
-                  transition={{ duration: 0.2 }}
-                  className="card" 
-                  style={{ padding: '1.25rem 1.5rem', display: 'flex', alignItems: 'center', gap: '1rem' }}
-                >
-                  <div style={{ 
-                    background: 'rgba(246, 141, 31, 0.15)', 
-                    color: 'var(--c-signal)', 
-                    padding: '0.75rem', 
-                    borderRadius: 'var(--radius-md)' 
-                  }}>
-                    <Clock size={24} />
+                <div className="border border-white/10 bg-neutral-950/75 backdrop-blur-xl rounded-[14px] px-6 py-5 flex items-center gap-4">
+                  <div className="animate-pulse bg-neutral-800 rounded-[10px] w-12 h-12" />
+                  <div className="flex-1 flex flex-col gap-2">
+                    <div className="animate-pulse bg-neutral-800 rounded w-[85px] h-3.5" />
+                    <div className="animate-pulse bg-neutral-800 rounded w-[110px] h-6" />
                   </div>
-                  <div>
-                    <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', fontWeight: 500 }}>Total Runtime</p>
-                    <h3 style={{ fontSize: '1.35rem', fontWeight: 700, color: 'var(--c-signal)' }}>{result.totalDurationFormatted}</h3>
-                  </div>
-                </motion.div>
+                </div>
 
-                <div className="card" style={{ padding: '1.25rem 1.5rem', display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '0.75rem', flexWrap: 'wrap' }}>
-                  <motion.button whileHover={{ scale: 1.03 }} whileTap={{ scale: 0.97 }} onClick={downloadJSON} className="btn btn-secondary" style={{ fontSize: '0.85rem' }}>
-                    <Download size={15} /> Export JSON
-                  </motion.button>
-                  <motion.button whileHover={{ scale: 1.03 }} whileTap={{ scale: 0.97 }} onClick={downloadTXT} className="btn btn-secondary" style={{ fontSize: '0.85rem' }}>
-                    <Download size={15} /> Export TXT
-                  </motion.button>
-                  <motion.button whileHover={{ scale: 1.03 }} whileTap={{ scale: 0.97 }} onClick={() => copyToClipboard('json')} className="btn btn-outline" style={{ fontSize: '0.85rem' }}>
-                    {copiedType === 'json' ? <Check size={15} /> : <Copy size={15} />}
-                    {copiedType === 'json' ? 'Copied JSON' : 'Copy JSON'}
-                  </motion.button>
+                <div className="border border-white/10 bg-neutral-950/75 backdrop-blur-xl rounded-[14px] px-6 py-5 flex items-center justify-end gap-3">
+                  <div className="animate-pulse bg-neutral-800 rounded-[10px] w-[100px] h-9" />
+                  <div className="animate-pulse bg-neutral-800 rounded-[10px] w-[100px] h-9" />
                 </div>
               </div>
 
-              {/* Video List Table */}
-              <div className="card" style={{ padding: '1.5rem' }}>
-                <div style={{ 
-                  display: 'flex', 
-                  justifyContent: 'space-between', 
-                  alignItems: 'center', 
-                  flexWrap: 'wrap', 
-                  gap: '1rem', 
-                  marginBottom: '1.25rem' 
-                }}>
-                  <h3 style={{ fontSize: '1.1rem', fontWeight: 700 }}>
-                    Playlist: <span style={{ color: 'var(--c-canvas-soft)' }}>{result.title}</span>
-                  </h3>
-
-                  <div style={{ position: 'relative', width: '260px' }}>
-                    <Search size={16} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dim)' }} />
-                    <input
-                      type="text"
-                      className="input-text"
-                      placeholder="Filter videos..."
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      style={{ paddingLeft: '2.25rem', paddingRight: '0.75rem', paddingTop: '0.45rem', paddingBottom: '0.45rem', fontSize: '0.875rem' }}
-                    />
-                  </div>
+              {/* Video List Table Skeleton */}
+              <div className="border border-white/10 bg-neutral-950/75 backdrop-blur-xl rounded-[14px] p-6">
+                <div className="flex justify-between items-center mb-6">
+                  <div className="animate-pulse bg-neutral-800 rounded w-[220px] h-6" />
+                  <div className="animate-pulse bg-neutral-800 rounded-[10px] w-[200px] h-9" />
                 </div>
 
-                <div 
-                  data-lenis-prevent
-                  style={{ 
-                    overflowY: 'auto', 
-                    maxHeight: '520px', 
-                    overscrollBehavior: 'contain',
-                    WebkitOverflowScrolling: 'touch'
-                  }}
-                >
-                  <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.925rem' }}>
-                    <thead>
-                      <tr style={{ borderBottom: '1px solid var(--border-subtle)', color: 'var(--text-muted)' }}>
-                        <th style={{ padding: '0.75rem 1rem', width: '60px' }}>#</th>
-                        <th style={{ padding: '0.75rem 1rem' }}>Video Title</th>
-                        <th style={{ padding: '0.75rem 1rem', width: '120px', textAlign: 'right' }}>Duration</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {filteredItems.map((item, idx) => (
-                        <motion.tr 
-                          key={item.id}
-                          initial={{ opacity: 0, y: 5 }}
-                          animate={{ opacity: 1, y: 0 }}
-                          transition={{ duration: 0.2, delay: Math.min(idx * 0.015, 0.3) }}
-                          style={{ borderBottom: '1px solid rgba(255, 255, 255, 0.04)', transition: 'background 0.15s ease' }}
-                          onMouseEnter={(e) => (e.currentTarget.style.background = 'rgba(255, 255, 255, 0.03)')}
-                          onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
-                        >
-                          <td style={{ padding: '0.85rem 1rem', color: 'var(--text-dim)', fontWeight: 600 }}>{item.id}</td>
-                          <td style={{ padding: '0.85rem 1rem', fontWeight: 500 }}>
-                            {item.videoId ? (
-                              <a 
-                                href={`https://www.youtube.com/watch?v=${item.videoId}`}
-                                target="_blank"
-                                rel="noreferrer"
-                                style={{ color: 'inherit', textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}
-                                onMouseEnter={(e) => (e.currentTarget.style.color = 'var(--c-canvas-soft)')}
-                                onMouseLeave={(e) => (e.currentTarget.style.color = 'inherit')}
-                              >
-                                <span>{item.title}</span>
-                                <ExternalLink size={13} opacity={0.5} />
-                              </a>
-                            ) : (
-                              item.title
-                            )}
-                          </td>
-                          <td style={{ padding: '0.85rem 1rem', textAlign: 'right' }}>
-                            <span className="badge badge-periwinkle" style={{ fontFamily: 'monospace' }}>
-                              {item.duration || '--:--'}
-                            </span>
-                          </td>
-                        </motion.tr>
-                      ))}
-                      {filteredItems.length === 0 && (
-                        <tr>
-                          <td colSpan={3} style={{ textAlign: 'center', padding: '2.5rem', color: 'var(--text-muted)' }}>
-                            No videos match your search.
-                          </td>
-                        </tr>
-                      )}
-                    </tbody>
-                  </table>
+                <div className="flex flex-col gap-3">
+                  {[1, 2, 3, 4, 5, 6, 7].map((n) => (
+                    <div 
+                      key={n} 
+                      className="flex items-center justify-between px-3.5 py-3 border-b border-white/5 gap-4"
+                    >
+                      <div className="animate-pulse bg-neutral-800 rounded w-6 h-4" />
+                      <div className="animate-pulse bg-neutral-800 rounded flex-1 h-4" style={{ maxWidth: `${75 - (n % 4) * 10}%` }} />
+                      <div className="animate-pulse bg-neutral-800 rounded-full w-[60px] h-[22px]" />
+                    </div>
+                  ))}
                 </div>
               </div>
-
-            </motion.section>
+            </motion.div>
           )}
-        </AnimatePresence>
 
-      </main>
+          {/* Results Area */}
+          <AnimatePresence>
+            {!loading && result && (
+              <motion.section 
+                initial={{ opacity: 0, y: 20 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -20 }}
+                transition={{ duration: 0.5 }}
+              >
+                
+                {/* Metric Overview Cards */}
+                <div className="grid grid-cols-[repeat(auto-fit,minmax(260px,1fr))] gap-4 mb-4">
+                  {/* Total Videos */}
+                  <motion.div 
+                    whileHover={{ y: -2 }}
+                    transition={{ duration: 0.2 }}
+                    className="border border-white/10 bg-neutral-950/75 backdrop-blur-xl rounded-[14px] px-6 py-5 flex items-center gap-4"
+                  >
+                    <div className="border border-white/10 bg-white/5 text-neutral-300 p-3 rounded-[10px]">
+                      <ListVideo size={24} />
+                    </div>
+                    <div>
+                      <p className="text-[0.8rem] font-medium text-neutral-400">
+                        {excludedIds.size > 0 ? 'Selected Videos' : 'Total Videos'}
+                      </p>
+                      <h3 className="text-2xl font-bold text-white">
+                        {selectedItems.length}
+                        {excludedIds.size > 0 && (
+                          <span className="text-sm font-medium text-neutral-500 ml-1.5">/ {result.totalVideos}</span>
+                        )}
+                      </h3>
+                    </div>
+                  </motion.div>
 
-      {/* ─── CLEAN FOOTER ─── */}
-      <footer style={{ 
-        borderTop: '1px solid var(--border-indigo)', 
-        background: 'var(--c-carbon-nav)', 
-        padding: '2.25rem 0',
-        marginTop: 'auto'
-      }}>
-        <div className="site-container" style={{ 
-          display: 'flex', 
-          justifyContent: 'space-between', 
-          alignItems: 'center', 
-          flexWrap: 'wrap', 
-          gap: '1.25rem' 
-        }}>
-          {/* Creator Mention as a Clean Button */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <span style={{ fontSize: '0.875rem', color: 'var(--text-muted)' }}>Created by</span>
-            <motion.a 
-              whileHover={{ scale: 1.05 }}
-              whileTap={{ scale: 0.95 }}
-              href="https://www.akarshan.me" 
-              target="_blank" 
-              rel="noreferrer"
-              className="btn btn-outline"
-              style={{ 
-                padding: '0.35rem 0.85rem', 
-                fontSize: '0.825rem',
-                color: 'var(--c-signal)',
-                borderColor: 'rgba(246, 141, 31, 0.4)',
-                background: 'rgba(246, 141, 31, 0.08)'
-              }}
-            >
-              <span>Akarshan</span>
-              <ExternalLink size={12} />
-            </motion.a>
-          </div>
+                  {/* Total Runtime + Playback Speed Calculator */}
+                  <motion.div 
+                    whileHover={{ y: -2 }}
+                    transition={{ duration: 0.2 }}
+                    className="border border-white/10 bg-neutral-950/75 backdrop-blur-xl rounded-[14px] px-6 py-5 flex flex-col justify-center gap-3"
+                  >
+                    <div className="flex items-center gap-4">
+                      <div className="border border-white/10 bg-white/5 text-neutral-300 p-3 rounded-[10px]">
+                        <Clock size={24} />
+                      </div>
+                      <div>
+                        <p className="text-[0.8rem] font-medium text-neutral-400">
+                          Total Runtime {playbackSpeed !== 1 ? `(${playbackSpeed}x)` : ''}
+                        </p>
+                        <h3 className="text-[1.35rem] font-bold text-white">{insights.adjustedFormatted}</h3>
+                      </div>
+                    </div>
 
-          {/* Legal Navigation & Copyright */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '1.5rem', fontSize: '0.875rem' }}>
-            <span style={{ fontSize: '0.8rem', color: 'var(--text-dim)' }}>
-              © {new Date().getFullYear()} TrackPulse.
-            </span>
-            <button 
-              onClick={() => setActiveModal('privacy')}
-              style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', fontWeight: 500 }}
-              onMouseEnter={(e) => (e.currentTarget.style.color = '#ffffff')}
-              onMouseLeave={(e) => (e.currentTarget.style.color = 'var(--text-muted)')}
-            >
-              Privacy Policy
-            </button>
-            <button 
-              onClick={() => setActiveModal('terms')}
-              style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', fontWeight: 500 }}
-              onMouseEnter={(e) => (e.currentTarget.style.color = '#ffffff')}
-              onMouseLeave={(e) => (e.currentTarget.style.color = 'var(--text-muted)')}
-            >
-              Terms & Conditions
-            </button>
-          </div>
-        </div>
-      </footer>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <Gauge size={13} className="text-neutral-500 mr-0.5" />
+                      {PLAYBACK_SPEEDS.map(speed => (
+                        <button
+                          key={speed}
+                          type="button"
+                          onClick={() => setPlaybackSpeed(speed)}
+                          className={`px-2 py-0.5 rounded-md text-xs font-semibold cursor-pointer transition-colors border ${
+                            playbackSpeed === speed
+                              ? 'bg-white text-black border-white'
+                              : 'bg-white/5 text-neutral-400 border-white/10 hover:text-white hover:bg-white/10'
+                          }`}
+                        >
+                          {speed}x
+                        </button>
+                      ))}
+                    </div>
+                  </motion.div>
+
+                  {/* Export & Copy Actions */}
+                  <div className="border border-white/10 bg-neutral-950/75 backdrop-blur-xl rounded-[14px] px-5 py-5 flex flex-col justify-center gap-2.5">
+                    <div className="grid grid-cols-3 gap-2.5">
+                      <ParticleButton
+                        fullWidth
+                        onClick={downloadJSON}
+                        pendingLabel="Exporting"
+                        successLabel="Exported"
+                        className="rounded-[10px] border border-white/15 bg-white/5 hover:bg-white/10 text-neutral-200 h-9 px-3 text-xs font-semibold"
+                      >
+                        <Download size={14} /> JSON
+                      </ParticleButton>
+                      <ParticleButton
+                        fullWidth
+                        onClick={downloadTXT}
+                        pendingLabel="Exporting"
+                        successLabel="Exported"
+                        className="rounded-[10px] border border-white/15 bg-white/5 hover:bg-white/10 text-neutral-200 h-9 px-3 text-xs font-semibold"
+                      >
+                        <FileText size={14} /> TXT
+                      </ParticleButton>
+                      <ParticleButton
+                        fullWidth
+                        onClick={downloadMarkdown}
+                        pendingLabel="Exporting"
+                        successLabel="Exported"
+                        className="rounded-[10px] border border-white/15 bg-white/5 hover:bg-white/10 text-neutral-200 h-9 px-3 text-xs font-semibold"
+                      >
+                        <ListChecks size={14} /> MD
+                      </ParticleButton>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <ParticleButton
+                        fullWidth
+                        onClick={() => copyToClipboard('md')}
+                        pendingLabel="Copying"
+                        successLabel="Copied"
+                        className="rounded-[10px] border border-white/15 bg-white/5 hover:bg-white/10 text-neutral-200 h-9 px-6 text-xs font-semibold"
+                      >
+                        <Copy size={14} /> Copy MD
+                      </ParticleButton>
+                      <ParticleButton
+                        fullWidth
+                        onClick={() => copyToClipboard('json')}
+                        pendingLabel="Copying"
+                        successLabel="Copied"
+                        className="rounded-[10px] bg-white text-black border border-white hover:bg-neutral-200 h-9 px-6 text-xs font-semibold"
+                      >
+                        <Copy size={14} /> Copy JSON
+                      </ParticleButton>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Playlist Insights Strip */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
+                  <div className="border border-white/10 bg-neutral-950/65 backdrop-blur-xl rounded-[12px] px-5 py-3.5 flex items-center gap-3">
+                    <BarChart3 size={16} className="text-neutral-400 shrink-0" />
+                    <div className="min-w-0">
+                      <p className="text-[0.72rem] uppercase tracking-wider text-neutral-500 font-semibold">Average Length</p>
+                      <p className="text-sm font-bold text-white truncate">{insights.averageFormatted}</p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={!insights.shortest}
+                    onClick={() => insights.shortest && scrollToVideo(insights.shortest.item.id)}
+                    className="border border-white/10 bg-neutral-950/65 hover:border-white/25 hover:bg-neutral-900/75 backdrop-blur-xl rounded-[12px] px-5 py-3.5 flex items-center gap-3 text-left cursor-pointer disabled:cursor-default transition-colors"
+                  >
+                    <TrendingDown size={16} className="text-neutral-400 shrink-0" />
+                    <div className="min-w-0">
+                      <p className="text-[0.72rem] uppercase tracking-wider text-neutral-500 font-semibold">Shortest Video</p>
+                      <p className="text-sm font-bold text-white truncate" title={insights.shortest?.item.title}>
+                        {insights.shortest ? `${insights.shortest.item.duration} · ${insights.shortest.item.title}` : '—'}
+                      </p>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!insights.longest}
+                    onClick={() => insights.longest && scrollToVideo(insights.longest.item.id)}
+                    className="border border-white/10 bg-neutral-950/65 hover:border-white/25 hover:bg-neutral-900/75 backdrop-blur-xl rounded-[12px] px-5 py-3.5 flex items-center gap-3 text-left cursor-pointer disabled:cursor-default transition-colors"
+                  >
+                    <TrendingUp size={16} className="text-neutral-400 shrink-0" />
+                    <div className="min-w-0">
+                      <p className="text-[0.72rem] uppercase tracking-wider text-neutral-500 font-semibold">Longest Video</p>
+                      <p className="text-sm font-bold text-white truncate" title={insights.longest?.item.title}>
+                        {insights.longest ? `${insights.longest.item.duration} · ${insights.longest.item.title}` : '—'}
+                      </p>
+                    </div>
+                  </button>
+                </div>
+
+                {/* Video List Table */}
+                <div className="border border-white/10 bg-neutral-950/75 backdrop-blur-xl rounded-[14px] p-6">
+                  <div className="flex justify-between items-center flex-wrap gap-4 mb-5">
+                    <h3 className="text-[1.1rem] font-bold text-white">
+                      Playlist: <span className="text-neutral-400 font-semibold">{result.title}</span>
+                    </h3>
+
+                    <div className="flex items-center gap-3 flex-wrap">
+                      {/* Range Selector */}
+                      <div className="flex items-center gap-1.5 text-xs">
+                        <span className="text-neutral-500 font-medium">Range:</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={result.totalVideos}
+                          placeholder="1"
+                          value={rangeStart}
+                          onChange={(e) => setRangeStart(e.target.value)}
+                          className="w-14 border border-white/15 bg-black/75 text-white placeholder:text-neutral-600 rounded-[8px] px-2 py-1.5 text-xs outline-none focus:border-white/40 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                        />
+                        <span className="text-neutral-600">–</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={result.totalVideos}
+                          placeholder={String(result.totalVideos)}
+                          value={rangeEnd}
+                          onChange={(e) => setRangeEnd(e.target.value)}
+                          className="w-14 border border-white/15 bg-black/75 text-white placeholder:text-neutral-600 rounded-[8px] px-2 py-1.5 text-xs outline-none focus:border-white/40 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={applyRangeSelection}
+                          className="px-2.5 py-1.5 rounded-[8px] border border-white/15 bg-white/5 hover:bg-white/10 text-neutral-200 font-semibold cursor-pointer transition-colors"
+                        >
+                          Apply
+                        </button>
+                        {excludedIds.size > 0 && (
+                          <button
+                            type="button"
+                            onClick={resetSelection}
+                            className="px-2 py-1.5 rounded-[8px] text-neutral-400 hover:text-white cursor-pointer transition-colors bg-transparent border-none"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Search Filter */}
+                      <div className="relative w-[220px]">
+                        <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500" />
+                        <input
+                          type="text"
+                          className="w-full border border-white/15 bg-black/75 text-white placeholder:text-neutral-500 rounded-[10px] pl-9 pr-3 py-[0.45rem] text-sm outline-none transition-colors focus:border-white/50"
+                          placeholder="Filter videos..."
+                          value={searchQuery}
+                          onChange={(e) => setSearchQuery(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div 
+                    data-lenis-prevent
+                    className="overflow-y-auto max-h-[520px] overscroll-contain"
+                  >
+                    <table className="w-full border-collapse text-left text-[0.925rem]">
+                      <thead>
+                        <tr className="border-b border-white/10 text-neutral-400">
+                          <th className="py-3 px-3 w-[40px]">
+                            <input
+                              type="checkbox"
+                              checked={allFilteredSelected}
+                              onChange={toggleSelectAllFiltered}
+                              aria-label="Select all visible videos"
+                              className="w-4 h-4 accent-white cursor-pointer rounded"
+                            />
+                          </th>
+                          <th className="py-3 px-3 w-[56px]">#</th>
+                          <th className="py-3 px-4">Video Title</th>
+                          <th className="py-3 px-4 w-[120px] text-right">Duration</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredItems.map((item, idx) => {
+                          const isSelected = !excludedIds.has(item.id);
+                          return (
+                            <motion.tr 
+                              key={item.id}
+                              id={`video-row-${item.id}`}
+                              initial={{ opacity: 0, y: 5 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              transition={{ duration: 0.2, delay: Math.min(idx * 0.015, 0.3) }}
+                              className={`border-b border-white/5 hover:bg-white/[0.03] transition-colors ${!isSelected ? 'opacity-40' : ''} ${highlightedId === item.id ? 'bg-white/10' : ''}`}
+                            >
+                              <td className="py-3.5 px-3">
+                                <input
+                                  type="checkbox"
+                                  checked={isSelected}
+                                  onChange={() => toggleItemSelection(item.id)}
+                                  aria-label={`Select ${item.title}`}
+                                  className="w-4 h-4 accent-white cursor-pointer rounded"
+                                />
+                              </td>
+                              <td className="py-3.5 px-3 font-semibold text-neutral-500">{item.id}</td>
+                              <td className="py-3.5 px-4 font-medium text-neutral-200">
+                                {item.videoId ? (
+                                  <a 
+                                    href={`https://www.youtube.com/watch?v=${item.videoId}`}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="inline-flex items-center gap-1.5 no-underline hover:text-white transition-colors"
+                                  >
+                                    <span>{item.title}</span>
+                                    <ExternalLink size={13} className="opacity-50" />
+                                  </a>
+                                ) : (
+                                  item.title
+                                )}
+                              </td>
+                              <td className="py-3.5 px-4 text-right">
+                                <span className="inline-flex items-center px-2.5 py-1 rounded-full border border-white/10 bg-white/5 text-neutral-300 text-xs font-semibold font-mono">
+                                  {item.duration || '--:--'}
+                                </span>
+                              </td>
+                            </motion.tr>
+                          );
+                        })}
+                        {filteredItems.length === 0 && (
+                          <tr>
+                            <td colSpan={4} className="text-center p-10 text-neutral-500">
+                              No videos match your search.
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+              </motion.section>
+            )}
+          </AnimatePresence>
+
+        </main>
+
+        {/* ─── SHUTTER GLYPH FOOTER ─── */}
+        <ShutterGlyphFooter
+          brand="TrackPulse"
+          wordmark="TRACKPULSE"
+          shutterAt={4}
+          company="TrackPulse"
+          since={new Date().getFullYear()}
+          background="transparent"
+          ink="#ffffff"
+          className="border-t border-white/10"
+          creator={{ label: 'Akarshan', href: 'https://www.akarshan.me' }}
+          github={{ label: 'GitHub', href: 'https://github.com/Akarshan-real/TrackPulse' }}
+          socials={[]}
+          legal={[
+            { label: 'Privacy Policy', href: '#privacy' },
+            { label: 'Terms & Conditions', href: '#terms' },
+          ]}
+          onLinkClick={(label) => {
+            if (label === 'Privacy Policy') setActiveModal('privacy');
+            if (label === 'Terms & Conditions') setActiveModal('terms');
+          }}
+        />
+
+      </div>
 
       {/* ─── MODALS WITH ANIMATION ─── */}
       <AnimatePresence>
@@ -619,7 +926,7 @@ export default function Home() {
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            className="modal-overlay" 
+            className="fixed inset-0 bg-black/80 backdrop-blur-md flex items-center justify-center z-[1000] p-6"
             onClick={() => setActiveModal(null)}
           >
             <motion.div 
@@ -627,20 +934,19 @@ export default function Home() {
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
               transition={{ duration: 0.2 }}
-              className="card" 
-              style={{ width: '100%', maxWidth: '540px', padding: '1.75rem' }}
+              className="border border-white/15 bg-neutral-950 rounded-[14px] w-full max-w-[540px] p-7 shadow-2xl"
               onClick={(e) => e.stopPropagation()}
             >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                  {activeModal === 'privacy' ? <ShieldCheck size={20} color="var(--c-canvas-soft)" /> : <FileText size={20} color="var(--c-canvas-soft)" />}
-                  <h3 style={{ fontSize: '1.2rem', fontWeight: 700 }}>
+              <div className="flex justify-between items-center mb-5">
+                <div className="flex items-center gap-2 text-white">
+                  {activeModal === 'privacy' ? <ShieldCheck size={20} className="text-neutral-300" /> : <FileText size={20} className="text-neutral-300" />}
+                  <h3 className="text-[1.2rem] font-bold">
                     {activeModal === 'privacy' ? 'Privacy Policy' : 'Terms & Conditions'}
                   </h3>
                 </div>
                 <button 
                   onClick={() => setActiveModal(null)}
-                  style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer' }}
+                  className="bg-transparent border-none cursor-pointer text-neutral-400 hover:text-white transition-colors"
                 >
                   <X size={20} />
                 </button>
@@ -648,19 +954,11 @@ export default function Home() {
 
               <div 
                 data-lenis-prevent
-                style={{ 
-                  fontSize: '0.9rem', 
-                  color: 'var(--text-muted)', 
-                  lineHeight: 1.6, 
-                  maxHeight: '340px', 
-                  overflowY: 'auto',
-                  paddingRight: '0.5rem',
-                  overscrollBehavior: 'contain'
-                }}
+                className="text-[0.9rem] text-neutral-400 leading-relaxed max-h-[340px] overflow-y-auto pr-2 overscroll-contain"
               >
                 {activeModal === 'privacy' ? (
                   <div>
-                    <p style={{ marginBottom: '1rem' }}>
+                    <p className="mb-4">
                       TrackPulse values your privacy. We process playlist URLs on-the-fly and do not retain, store, or track any personal information or query logs.
                     </p>
                     <p>
@@ -669,21 +967,21 @@ export default function Home() {
                   </div>
                 ) : (
                   <div>
-                    <p style={{ marginBottom: '1rem' }}>
-                      1. <strong>Usage</strong>: TrackPulse is an open metadata extraction tool intended for educational, analytical, and productivity workflows.
+                    <p className="mb-4">
+                      1. <strong className="text-neutral-200">Usage</strong>: TrackPulse is an open metadata extraction tool intended for educational, analytical, and productivity workflows.
                     </p>
-                    <p style={{ marginBottom: '1rem' }}>
-                      2. <strong>Public Data</strong>: All video titles and duration information are gathered directly from publicly available YouTube playlist endpoints.
+                    <p className="mb-4">
+                      2. <strong className="text-neutral-200">Public Data</strong>: All video titles and duration information are gathered directly from publicly available YouTube playlist endpoints.
                     </p>
                     <p>
-                      3. <strong>Disclaimer</strong>: This application is provided on an &quot;as-is&quot; basis without warranties of any kind.
+                      3. <strong className="text-neutral-200">Disclaimer</strong>: This application is provided on an &quot;as-is&quot; basis without warranties of any kind.
                     </p>
                   </div>
                 )}
               </div>
 
-              <div style={{ marginTop: '1.5rem', textAlign: 'right' }}>
-                <button onClick={() => setActiveModal(null)} className="btn btn-secondary" style={{ fontSize: '0.85rem' }}>
+              <div className="mt-6 text-right">
+                <button onClick={() => setActiveModal(null)} className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-[10px] bg-white text-black hover:bg-neutral-200 transition-colors text-[0.85rem] font-semibold cursor-pointer">
                   Close
                 </button>
               </div>
